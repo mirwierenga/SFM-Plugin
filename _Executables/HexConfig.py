@@ -101,7 +101,7 @@ def get_hex_offsets():
 
     return radius_i, yheight2, xwidth2
 
-
+'''
 def make_trim_grid(base_folder, root_folder, watershed):
     """creates trim grid that covers maplist extent and clips to it, may be used when infilling in step 3"""
     maplist_file = (base_folder /f"_{watershed}_MapList_FULL.csv")
@@ -148,7 +148,128 @@ def make_trim_grid(base_folder, root_folder, watershed):
     outfile = (trim_folder / f"{watershed}_TRIM.tif")
     with rasterio.open(outfile, "w", driver="GTiff", height=nrows, width=ncols, count=1, dtype=np.float32, crs="EPSG:3005", transform=transform, nodata=-9999) as dst:
         dst.write(trim_array, 1)
+'''
+def make_trim_grid(base_folder, root_folder, watershed):
+    """Creates 25m TRIM grid with exact 1000-byte binary GeoTIFF header matching legacy VB6 output."""
+    maplist_file = base_folder / f"_{watershed}_MapList_FULL.csv"
+    maplist = pd.read_csv(maplist_file)
 
+    max_x = float(maplist["x"].max() + 10000)
+    min_x = float(maplist["x"].min())
+    max_y = float(maplist["y"].max())
+    min_y = float(maplist["y"].min() - 10000)
+
+    hull_width = max_x - min_x
+    hull_height = max_y - min_y
+    cell = 25
+    ncols = int(round(hull_width / cell))
+    nrows = int(round(hull_height / cell))
+
+    x_ul = min_x
+    y_ul = max_y
+    strip_bytecounts = ncols * nrows * 4
+
+    # 1. Build exact 1000-byte GeoTIFF header matching VB6 Put #100
+    header = bytearray(1000)
+
+    # Little-endian TIFF header ("II", 42, IFD offset = 8) & 16 IFD entries
+    header[0:8] = b"II" + struct.pack("<HI", 42, 8)
+    header[8:10] = struct.pack("<H", 16)
+
+    # 16 IFD entries x 12 bytes (<hHII preserves VB6 signed negative tagIDs)
+    ifd_entries = [
+        (256, 3, 1, ncols),             # ImageWidth
+        (257, 3, 1, nrows),             # ImageLength
+        (258, 3, 1, 32),                # BitsPerSample
+        (259, 3, 1, 1),                 # Compression (Uncompressed)
+        (262, 3, 1, 1),                 # PhotometricInterpretation
+        (273, 4, 1, 1000),              # StripOffsets -> exact byte 1000
+        (277, 3, 1, 1),                 # SamplesPerPixel
+        (278, 3, 1, ncols),             # RowsPerStrip (matches VB quirk)
+        (279, 4, 1, strip_bytecounts),  # StripByteCounts
+        (284, 3, 1, 1),                 # PlanarConfiguration
+        (339, 3, 1, 3),                 # SampleFormat (IEEE Float)
+        (-31986, 12, 3, 200),           # ModelPixelScaleTag -> offset 200
+        (-31614, 12, 6, 230),           # ModelTiepointTag -> offset 230
+        (-30801, 3, 32, 280),           # GeoKeyDirectoryTag -> offset 280
+        (-30799, 2, 25, 360),           # GeoAsciiParamsTag -> offset 360
+        (-23423, 2, 5, 500),            # GDAL_NODATA -> offset 500
+    ]
+
+    offset = 10
+    for tag_id, tag_type, tag_count, tag_val in ifd_entries:
+        struct.pack_into("<hHII", header, offset, tag_id, tag_type, tag_count, tag_val)
+        offset += 12
+
+    # TIFFres (cellx, celly, cellz) at byte 200 (VB 201)
+    struct.pack_into("<3d", header, 200, float(cell), float(cell), 0.0)
+
+    # TIFFutms (tiepoint raster & model coords) at byte 230 (VB 231)
+    struct.pack_into("<6d", header, 230, 0.0, 0.0, 0.0, x_ul, y_ul, 0.0)
+
+    # GeoKeyDirectoryTag (NAD83 / BC Albers EPSG:3005) at byte 280 (VB 281)
+    geo_keys = bytes([
+        1, 0, 1, 0, 0, 0, 7, 0,
+        0, 4, 0, 0, 1, 0, 1, 0,
+        1, 4, 0, 0, 1, 0, 1, 0,
+        2, 4, 177, 135, 18, 0, 0, 0,
+        1, 8, 177, 135, 6, 0, 18, 0,
+        6, 8, 0, 0, 1, 0, 142, 35,
+        0, 12, 0, 0, 1, 0, 189, 11,
+        4, 12, 0, 0, 1, 0, 41, 35,
+    ])
+    header[280 : 280 + len(geo_keys)] = geo_keys
+
+    # GeoAsciiParamsTag at byte 360 (VB 361)
+    geo_ascii = b"NAD83 / BC Albers|NAD83|\x00\x00\x00\x00\x00\x00\x00\x00"
+    header[360 : 360 + len(geo_ascii)] = geo_ascii
+
+    # GDAL_NODATA ("\x00-9999") at byte 499 (VB 500)
+    nodata_bytes = bytes([0, 45, 57, 57, 57, 57])
+    header[499 : 499 + len(nodata_bytes)] = nodata_bytes
+
+    # 2. Sample 4000x4000 100k TRM tiles starting at byte 1000
+    trim_folder = root_folder / "_TRM"
+    trim_array = np.full((nrows, ncols), 0.0, dtype="<f4")
+
+    j_coords = y_ul - np.arange(nrows, dtype=np.float64) * cell
+    i_coords = x_ul + np.arange(ncols, dtype=np.float64) * cell
+
+    tile_x_idx = np.floor(i_coords / 100000.0).astype(int)
+    tile_y_idx = np.floor(j_coords / 100000.0).astype(int) + 1
+
+    tile_cache = {}
+    for ty in np.unique(tile_y_idx):
+        row_mask = np.where(tile_y_idx == ty)[0]
+        cy = ty * 100000.0
+        ypos = np.floor((cy - j_coords[row_mask]) / cell).astype(int)
+
+        for tx in np.unique(tile_x_idx):
+            col_mask = np.where(tile_x_idx == tx)[0]
+            cx = tx * 100000.0
+            xdist = np.floor((i_coords[col_mask] - cx) / cell).astype(int)
+
+            map100k = f"{tx * 10:03d}_{ty * 10:03d}"
+            if map100k not in tile_cache:
+                tile_file = trim_folder / f"TRM_{map100k}.tif"
+                if tile_file.exists():
+                    with open(tile_file, "rb") as tf:
+                        tf.seek(1000)
+                        tile_cache[map100k] = np.frombuffer(
+                            tf.read(4000 * 4000 * 4), dtype="<f4"
+                        ).reshape((4000, 4000))
+                else:
+                    tile_cache[map100k] = None
+
+            tile_data = tile_cache[map100k]
+            if tile_data is not None:
+                trim_array[np.ix_(row_mask, col_mask)] = tile_data[np.ix_(ypos, xdist)]
+
+    # 3. Write 1000-byte header + raw Float32 pixels
+    outfile = trim_folder / f"{watershed}_TRIM.tif"
+    with open(outfile, "wb") as f:
+        f.write(header)
+        f.write(trim_array.tobytes())
 
 def set_n1_n6(master_df):
     """Set n1-n6 neighbour global_ids for each hexagon using hex geometry"""
